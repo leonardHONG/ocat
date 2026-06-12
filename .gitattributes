@@ -1,0 +1,7 @@
+# Build target is Linux/WSL2 only; enforce LF everywhere to avoid CRLF noise
+# between the Windows-tracked working tree and WSL builds.
+* text=auto eol=lf
+*.sh text eol=lf
+*.png binary
+*.jpg binary
+*.safetensors binary

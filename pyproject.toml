@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ocat"
+version = "0.0.1"
+description = "ocat: Optimized CUDA Autoregressive Transformer runtime (single-GPU, SM89+)"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+
+[project.scripts]
+ocat-convert = "ocat.convert:main"
+ocat-dump-ref = "ocat.tools.dump_hf_reference:main"
+ocat-compare = "ocat.tools.compare_logits:main"
+
+[tool.setuptools.packages.find]
+where = ["python"]
