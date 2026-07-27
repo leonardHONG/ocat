@@ -1,2 +1,3 @@
-# C++ unit tests (enabled via -DOCAT_BUILD_TESTS=ON).
-# First targets land with M1: test_memory_pool, test_kv_cache.
+add_executable(test_execution_plan test_execution_plan.cpp)
+target_link_libraries(test_execution_plan PRIVATE ocat_core)
+add_test(NAME execution_plan COMMAND test_execution_plan)

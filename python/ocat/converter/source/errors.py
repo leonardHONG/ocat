@@ -1,0 +1,2 @@
+class SourceScanError(ValueError):
+    pass

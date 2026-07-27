@@ -4,31 +4,11 @@
 #include <memory>
 #include <vector>
 
+#include "ocat/kv_layout.h"
 #include "ocat/memory_pool.h"
 #include "ocat/types.h"
 
 namespace ocat {
-
-// KV layout is a kernel contract, not just a storage format. NHD is the
-// default public layout; XPacked exists only as an internal experimental
-// layout selected by the ExecutionPlanner for custom kernels (ADR-001).
-enum class KVLayout : uint8_t {
-  kNHD,      // [block, token, kv_head, head_dim] — default, FlashInfer-compatible
-  kHND,      // [block, kv_head, token, head_dim]
-  kXPacked,  // [block, kv_head, head_dim/x, token, x] — internal experimental
-};
-
-enum class KVBackend : uint8_t {
-  kContiguousDebug,  // permanent debug backend, never removed
-  kPagedNHD,
-  kPagedHND,
-  kPagedXPackedExperimental,
-};
-
-enum class ScaleGranularity : uint8_t {
-  kNone,
-  kPerBlockPerKVHead,  // FP8 KV default (ADR-005)
-};
 
 // Block metadata stores ids only. Device addresses derive from
 // base + block_id * block_stride; raw pointers never appear here, which keeps
@@ -39,22 +19,6 @@ struct KVBlockMeta {
   int16_t num_tokens = 0;  // < block_size means unsealed; unsealed blocks are never shared
   int16_t flags = 0;
   uint64_t prefix_hash = 0;
-};
-
-// Byte-level pool layout, fixed at plan time. Scale regions are reserved even
-// in BF16 mode so enabling FP8 KV later never reshapes the pool (ADR-005).
-struct KVCacheLayoutPlan {
-  KVLayout layout = KVLayout::kNHD;
-  DType kv_dtype = DType::kBF16;
-  DType scale_dtype = DType::kF32;
-
-  size_t k_base_offset = 0;
-  size_t v_base_offset = 0;
-  size_t k_scale_base_offset = 0;
-  size_t v_scale_base_offset = 0;
-
-  size_t block_stride_bytes = 0;
-  size_t scale_stride_bytes = 0;
 };
 
 struct KVCacheConfig {

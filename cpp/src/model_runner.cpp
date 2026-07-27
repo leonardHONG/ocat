@@ -4,21 +4,26 @@
 
 namespace ocat {
 
-struct ModelRunner::Impl {};  // TODO(M1)
-
-ModelRunner::ModelRunner(const ModelSpec& /*spec*/,
-                         const ExecutionPlan& /*plan*/, MemoryPool& /*pool*/,
-                         KVCacheManager& /*kv_cache*/) {
-  throw std::runtime_error("ocat::ModelRunner: not implemented (M1)");
+void* RuntimeBindings::resolve(const BufferBinding& binding) const {
+  if (resolve_buffer == nullptr) {
+    throw std::invalid_argument("RuntimeBindings has no buffer resolver");
+  }
+  auto* base = static_cast<std::byte*>(
+      resolve_buffer(context, binding.slot));
+  if (base == nullptr) {
+    throw std::runtime_error("RuntimeBindings could not resolve a buffer");
+  }
+  return base + binding.offset_bytes;
 }
 
-ModelRunner::~ModelRunner() = default;
+ModelRunner::ModelRunner(KernelExecutor& kernel_executor, Stream stream)
+    : kernel_executor_(kernel_executor), stream_(stream) {}
 
-void ModelRunner::run_step(const ScheduledBatch& /*batch*/,
-                           Stream /*stream*/) {
-  throw std::runtime_error("ocat::ModelRunner::run_step: not implemented (M1)");
+void ModelRunner::execute(const ExecutionPlan& plan,
+                          const RuntimeBindings& runtime) const {
+  for (const auto& invocation : plan.invocations) {
+    kernel_executor_.launch(invocation, runtime, stream_);
+  }
 }
-
-const float* ModelRunner::device_logits() const { return nullptr; }
 
 }  // namespace ocat

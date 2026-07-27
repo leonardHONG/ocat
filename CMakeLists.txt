@@ -10,7 +10,7 @@ option(OCAT_BUILD_TESTS "Build C++ tests" OFF)
 
 add_library(ocat_core STATIC
   cpp/src/types.cpp
-  cpp/src/planner.cpp
+  cpp/src/execution_planner.cpp
   cpp/src/memory_pool.cpp
   cpp/src/kv_cache.cpp
   cpp/src/scheduler.cpp
@@ -52,5 +52,6 @@ if(OCAT_ENABLE_CUDA)
 endif()
 
 if(OCAT_BUILD_TESTS)
+  enable_testing()
   add_subdirectory(tests/cpp)
 endif()

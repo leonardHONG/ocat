@@ -11,7 +11,7 @@ Frontend       CLI、benchmark、未来的薄 HTTP 层
 Engine Core    请求生命周期，submit/step API
 Scheduler      token-budget 调度，decode 优先，chunked prefill
 KV Cache       paged NHD block 池，GPU 常驻 block table
-Model Runner   手写静态层序列，按 ExecutionPlan 执行，CUDA Graph 重放
+Model Runner   机械执行 KernelInvocation 序列，CUDA Graph 重放
 Kernels        按 SM 架构分族 dispatch，cuBLASLt 加自研融合算子
 Memory         一次性 arena 分配，稳态零 malloc
 ```
@@ -24,15 +24,15 @@ Scheduler 的策略是统一的：所有请求共享一个 token budget，decode
 
 KV Cache 的默认布局是 NHD，块地址由 block id 推导，元数据里不出现裸指针。即使在纯 BF16 模式下，池子也为 FP8 的 scale 预留了区域，启用量化时布局不需要推倒重来。最早的 contiguous 布局永久保留，作为 paged 路径出问题时的二分工具。
 
-Model Runner 不是通用图执行器。层循环就是代码，ExecutionPlan 提供权重、kernel 选择和缓冲规划。decode 的稳态目标是一整步捕获成一张 CUDA Graph 直接重放。
+Model Runner 不是通用图执行器，也不理解模型类型。ExecutionPlanner 在加载阶段把 dense decoder 编译为 prefill 计划和按 batch bucket 划分的 decode 计划；每个计划是已经确定 kernel、buffer、scalar 和 launch 配置的 KernelInvocation 序列。Model Runner 只做绑定与执行，decode 的稳态目标是一整步捕获成一张 CUDA Graph 直接重放。
 
 Kernel 层把 sm_89、sm_90a、sm_100、sm_120 当成四个独立的家族。GeForce Blackwell 和数据中心 Blackwell 名字相同，但指令、库支持和编译目标都要分开验证；好消息是 sm_120 的编程模型更接近 Ada，在 4090 上的投入可以直接复用到 5090。
 
 ## 窄腰
 
-ExecutionPlanner 是整个系统的窄腰。它读入 ModelSpec 和硬件信息，输出 LayerPlan、FusedLayerPlan、KernelPlan、MemoryPlan 和 GraphPlan。所有横切决策，包括 dtype、KV 布局、权重融合、graph bucket、架构分派和显存预算，都在这一处一次决定。推理框架最容易腐烂的地方就是这些决策散落在 runtime 分支和 kernel 里互相耦合，窄腰的存在就是为了堵住这件事。
+ExecutionPlanner 是整个系统的窄腰。它读入 ModelSpec、ModelArtifact、DeviceInfo 和 PlannerConfig，输出包含 prefill/decode ExecutionPlan 的 ExecutableModel。所有横切决策，包括 dtype、KV 布局、权重布局、kernel provider、graph bucket、架构分派和显存预算，都在这一处一次决定。推理框架最容易腐烂的地方就是这些决策散落在 runtime 分支和 kernel 里互相耦合，窄腰的存在就是为了堵住这件事。
 
-权重融合是窄腰决策的典型例子。LayerPlan 永远保留模型的真实结构，q、k、v 分开，bias 和 norm 是可选项；融合后的 FusedLayerPlan 是 planner 的产物，融合张量在转换工具里物化并记录在 layout.json，加载器只做 mmap 和填充，不做任何拼接。
+权重融合是窄腰决策的典型例子。ModelSpec 只保留模型语义，ModelArtifact 使用规范化的 WeightRole 和 byte offset 描述转换后的权重；融合张量在转换工具里物化并记录在 artifact 中，加载器只做映射和绑定，不在热路径拼接。ExecutionPlan 通过固定 BufferSlot 和 offset 引用这些权重。
 
 ## 设计原则
 
