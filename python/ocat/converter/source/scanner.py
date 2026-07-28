@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+import os
+import stat
 from collections import defaultdict
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
+from ocat.converter.schema.errors import SchemaError
+from ocat.converter.schema.validation import (
+    portable_artifact_path_key,
+    relative_artifact_path,
+)
 from ocat.converter.source.errors import SourceScanError
 from ocat.converter.source.json_reader import (
     INDEX_JSON_LIMIT_BYTES,
@@ -12,6 +19,8 @@ from ocat.converter.source.json_reader import (
 from ocat.converter.source.metadata import (
     ExternalModel,
     ExternalModelMetadata,
+    SourceFileFingerprint,
+    SourcePathFingerprint,
     SourceTensorMetadata,
 )
 from ocat.converter.source.safetensors_header import (
@@ -43,8 +52,10 @@ class SourceScanner:
             weight_index_file,
             weight_files,
             weight_file_sizes,
+            weight_file_fingerprints,
             tensors,
         ) = self._scan_weights(root)
+        tokenizer_files, tokenizer_file_fingerprints = self._find_tokenizer_files(root)
         metadata = ExternalModelMetadata(
             model_type=model_type,
             architectures=architectures,
@@ -53,7 +64,9 @@ class SourceScanner:
             weight_index_file=weight_index_file,
             weight_files=weight_files,
             weight_file_sizes=weight_file_sizes,
-            tokenizer_files=self._find_tokenizer_files(root),
+            weight_file_fingerprints=weight_file_fingerprints,
+            tokenizer_files=tokenizer_files,
+            tokenizer_file_fingerprints=tokenizer_file_fingerprints,
             tensors=tensors,
             has_remote_code=self._has_remote_code(config),
         )
@@ -129,6 +142,7 @@ class SourceScanner:
         str | None,
         tuple[str, ...],
         dict[str, int],
+        dict[str, SourceFileFingerprint],
         dict[str, SourceTensorMetadata],
     ]:
         index_files = sorted(root.glob("*.safetensors.index.json"))
@@ -168,6 +182,7 @@ class SourceScanner:
         None,
         tuple[str, ...],
         dict[str, int],
+        dict[str, SourceFileFingerprint],
         dict[str, SourceTensorMetadata],
     ]:
         candidates = sorted(
@@ -191,11 +206,14 @@ class SourceScanner:
         header = read_safetensors_header(weight_file)
         if not header.tensors:
             raise SourceScanError(f"{weight_file}: no tensors found")
+        if header.file_fingerprint is None:
+            raise SourceScanError(f"{weight_file}: source fingerprint is unavailable")
         tensors = self._source_tensors(relative, header)
         return (
             None,
             (relative,),
             {relative: header.file_size},
+            {relative: header.file_fingerprint},
             tensors,
         )
 
@@ -207,6 +225,7 @@ class SourceScanner:
         str,
         tuple[str, ...],
         dict[str, int],
+        dict[str, SourceFileFingerprint],
         dict[str, SourceTensorMetadata],
     ]:
         index = read_json_object(
@@ -235,6 +254,7 @@ class SourceScanner:
             shard_tensors[shard].add(tensor_name)
         tensors: dict[str, SourceTensorMetadata] = {}
         weight_file_sizes: dict[str, int] = {}
+        weight_file_fingerprints: dict[str, SourceFileFingerprint] = {}
         resolved_shards: dict[Path, str] = {}
         for shard in sorted(shard_tensors):
             shard_path = root.joinpath(*PurePosixPath(shard).parts)
@@ -257,6 +277,10 @@ class SourceScanner:
                 )
             resolved_shards[resolved_shard] = shard
             header = read_safetensors_header(shard_path)
+            if header.file_fingerprint is None:
+                raise SourceScanError(
+                    f"{shard_path}: source fingerprint is unavailable"
+                )
             expected_names = shard_tensors[shard]
             actual_names = set(header.tensors)
             missing = sorted(expected_names - actual_names)
@@ -276,11 +300,13 @@ class SourceScanner:
                     )
                 tensors[name] = tensor
             weight_file_sizes[shard] = header.file_size
+            weight_file_fingerprints[shard] = header.file_fingerprint
         self._validate_index_total_size(index, tensors, index_path)
         return (
             index_path.relative_to(root).as_posix(),
             tuple(sorted(shard_tensors)),
             weight_file_sizes,
+            weight_file_fingerprints,
             tensors,
         )
 
@@ -348,13 +374,22 @@ class SourceScanner:
             for name, entry in header.tensors.items()
         }
 
-    def _find_tokenizer_files(self, root: Path) -> tuple[str, ...]:
-        files: set[str] = set()
+    def _find_tokenizer_files(
+        self,
+        root: Path,
+    ) -> tuple[tuple[str, ...], dict[str, SourcePathFingerprint]]:
+        files: dict[str, SourcePathFingerprint] = {}
+        destinations: dict[str, str] = {}
         for name in _TOKENIZER_FILE_NAMES:
             path = root / name
             if path.is_file():
-                self._validate_source_path(root, path, name)
-                files.add(name)
+                self._add_tokenizer_file(
+                    root,
+                    path,
+                    name,
+                    files,
+                    destinations,
+                )
         tokenizer_directory = root / "tokenizer"
         if tokenizer_directory.is_dir():
             self._validate_source_path(
@@ -365,29 +400,108 @@ class SourceScanner:
             for path in tokenizer_directory.rglob("*"):
                 if path.is_file():
                     relative = path.relative_to(root).as_posix()
-                    self._validate_source_path(root, path, relative)
-                    files.add(relative)
+                    self._add_tokenizer_file(
+                        root,
+                        path,
+                        relative,
+                        files,
+                        destinations,
+                    )
                     if len(files) > _MAX_TOKENIZER_FILES:
                         raise SourceScanError(
                             f"{tokenizer_directory}: too many tokenizer files"
                         )
-        return tuple(sorted(files))
+        ordered = tuple(sorted(files))
+        return ordered, {path: files[path] for path in ordered}
+
+    def _add_tokenizer_file(
+        self,
+        root: Path,
+        path: Path,
+        relative: str,
+        files: dict[str, SourcePathFingerprint],
+        destinations: dict[str, str],
+    ) -> None:
+        normalized = self._relative_path(relative, f"{relative}: tokenizer path")
+        suffix = normalized.removeprefix("tokenizer/")
+        destination = f"tokenizer/{suffix}"
+        try:
+            relative_artifact_path(destination, "tokenizer destination")
+        except SchemaError as error:
+            raise SourceScanError(str(error)) from error
+        key = portable_artifact_path_key(destination)
+        previous = destinations.get(key)
+        if previous is not None and previous != normalized:
+            raise SourceScanError(
+                f"tokenizer sources {previous!r} and {normalized!r} "
+                "have a case-insensitive destination collision"
+            )
+        destinations[key] = normalized
+        files[normalized] = self._fingerprint_source_path(
+            root,
+            path,
+            normalized,
+        )
+
+    def _fingerprint_source_path(
+        self,
+        root: Path,
+        path: Path,
+        context: str,
+    ) -> SourcePathFingerprint:
+        resolved_before = self._validate_source_path(root, path, context)
+        try:
+            with path.open("rb") as stream:
+                before = os.fstat(stream.fileno())
+                if not stat.S_ISREG(before.st_mode):
+                    raise SourceScanError(f"{context}: expected regular source file")
+                resolved_open = self._validate_source_path(root, path, context)
+                if not _same_path(resolved_before, resolved_open):
+                    raise SourceScanError(
+                        f"{context}: source path target changed during scan"
+                    )
+                landing = os.stat(resolved_open, follow_symlinks=False)
+                if not _same_file_state(before, landing):
+                    raise SourceScanError(
+                        f"{context}: source path target changed during scan"
+                    )
+                fingerprint = SourcePathFingerprint.from_stat(
+                    before,
+                    resolved_path=resolved_open,
+                )
+                after = os.fstat(stream.fileno())
+                if not fingerprint.matches_stat(after):
+                    raise SourceScanError(f"{context}: source file changed during scan")
+        except SourceScanError:
+            raise
+        except OSError as error:
+            raise SourceScanError(f"{context}: cannot inspect source file") from error
+        resolved_after = self._validate_source_path(root, path, context)
+        if not fingerprint.matches_resolved_path(resolved_after):
+            raise SourceScanError(f"{context}: source path target changed during scan")
+        try:
+            landing_after = os.stat(resolved_after, follow_symlinks=False)
+        except OSError as error:
+            raise SourceScanError(f"{context}: cannot inspect source file") from error
+        if not fingerprint.matches_stat(landing_after):
+            raise SourceScanError(f"{context}: source file changed during scan")
+        return fingerprint
 
     def _validate_source_path(
         self,
         root: Path,
         path: Path,
         context: str,
-    ) -> None:
+    ) -> Path:
         try:
             resolved = path.resolve(strict=True)
         except OSError as error:
             raise SourceScanError(f"{context}: cannot resolve source path") from error
         if self._is_within(resolved, root):
-            return
+            return resolved
         blob_root = self._hf_cache_blob_root(root)
         if blob_root is not None and self._is_within(resolved, blob_root):
-            return
+            return resolved
         raise SourceScanError(f"{context}: symbolic link escapes the model source")
 
     def _hf_cache_blob_root(self, root: Path) -> Path | None:
@@ -413,14 +527,29 @@ class SourceScanner:
     def _relative_path(self, value: Any, context: str) -> str:
         if not isinstance(value, str) or not value:
             raise SourceScanError(f"{context}: expected non-empty relative path")
-        if "\\" in value:
-            raise SourceScanError(f"{context}: path must use '/'")
+        if "\\" in value or any(ord(character) < 32 for character in value):
+            raise SourceScanError(f"{context}: expected normalized relative path")
         path = PurePosixPath(value)
         if (
             path.is_absolute()
             or PureWindowsPath(value).drive
             or str(path) != value
+            or not path.parts
             or any(part in {"", ".", ".."} for part in path.parts)
         ):
             raise SourceScanError(f"{context}: expected normalized relative path")
         return value
+
+
+def _same_file_state(left: os.stat_result, right: os.stat_result) -> bool:
+    return (
+        left.st_size == right.st_size
+        and left.st_dev == right.st_dev
+        and left.st_ino == right.st_ino
+        and left.st_mtime_ns == right.st_mtime_ns
+        and left.st_ctime_ns == right.st_ctime_ns
+    )
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    return os.path.normcase(os.fspath(left)) == os.path.normcase(os.fspath(right))

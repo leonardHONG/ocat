@@ -1,15 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import struct
+from dataclasses import dataclass, replace
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, BinaryIO
 
 from ocat.converter.source.errors import SourceScanError
 from ocat.converter.source.json_reader import parse_json_object
+from ocat.converter.source.metadata import SourceFileFingerprint
 
 MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
 
@@ -48,8 +50,10 @@ class SafeTensorEntry:
 class SafeTensorsHeader:
     file_size: int
     header_size: int
+    header_sha256: str
     metadata: Mapping[str, str]
     tensors: Mapping[str, SafeTensorEntry]
+    file_fingerprint: SourceFileFingerprint | None = None
 
 
 def parse_safetensors_header(
@@ -96,6 +100,7 @@ def parse_safetensors_header(
     return SafeTensorsHeader(
         file_size=file_size,
         header_size=header_size,
+        header_sha256=hashlib.sha256(prefix + header_data).hexdigest(),
         metadata=MappingProxyType(metadata),
         tensors=MappingProxyType(tensors),
     )
@@ -104,11 +109,23 @@ def parse_safetensors_header(
 def read_safetensors_header(path: Path) -> SafeTensorsHeader:
     try:
         with path.open("rb") as stream:
-            file_size = os.fstat(stream.fileno()).st_size
-            return parse_safetensors_header(
+            before = os.fstat(stream.fileno())
+            header = parse_safetensors_header(
                 stream,
-                file_size=file_size,
+                file_size=before.st_size,
                 context=str(path),
+            )
+            after = os.fstat(stream.fileno())
+            if not _same_file_state(before, after):
+                raise SourceScanError(
+                    f"{path}: safetensors file changed while reading its header"
+                )
+            return replace(
+                header,
+                file_fingerprint=SourceFileFingerprint.from_stat(
+                    after,
+                    header_sha256=header.header_sha256,
+                ),
             )
     except SourceScanError:
         raise
@@ -258,3 +275,13 @@ def _expected_size(
             return span_size + 1
         element_count *= dimension
     return element_count * dtype_size
+
+
+def _same_file_state(first: os.stat_result, second: os.stat_result) -> bool:
+    return (
+        first.st_size == second.st_size
+        and first.st_dev == second.st_dev
+        and first.st_ino == second.st_ino
+        and first.st_mtime_ns == second.st_mtime_ns
+        and first.st_ctime_ns == second.st_ctime_ns
+    )

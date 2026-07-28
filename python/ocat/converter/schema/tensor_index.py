@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -15,6 +16,7 @@ from ocat.converter.schema.validation import (
     int_value,
     load_json,
     object_value,
+    reject_portable_path_collisions,
     relative_artifact_path,
     require_version,
     string_value,
@@ -60,23 +62,18 @@ _LAYER_ROLES = {
 @dataclass(frozen=True)
 class TensorDescriptor:
     role: TensorRole
-    storage_file: str
-    storage_key: str
     dtype: DataType
     shape: tuple[int, ...]
     layout: TensorLayout
     layer: int | None = None
+    alias_of: str | None = None
+    storage_file: str | None = None
+    storage_key: str | None = None
+    sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.role, TensorRole):
             raise SchemaError("tensor.role: expected TensorRole")
-        path = relative_artifact_path(
-            self.storage_file,
-            "tensor.storage_file",
-        )
-        if not path.endswith(".safetensors"):
-            raise SchemaError("tensor.storage_file: expected .safetensors file")
-        string_value(self.storage_key, "tensor.storage_key")
         if not isinstance(self.dtype, DataType):
             raise SchemaError("tensor.dtype: expected DataType")
         if not isinstance(self.shape, tuple) or not self.shape:
@@ -93,13 +90,37 @@ class TensorDescriptor:
             int_value(self.layer, "tensor.layer", minimum=0)
         elif self.layer is not None:
             raise SchemaError(f"tensor.layer: forbidden for role {self.role.value!r}")
+        if self.alias_of is None:
+            path = relative_artifact_path(
+                self.storage_file,
+                "tensor.storage_file",
+            )
+            if not path.endswith(".safetensors"):
+                raise SchemaError("tensor.storage_file: expected .safetensors file")
+            string_value(self.storage_key, "tensor.storage_key")
+            if not isinstance(self.sha256, str) or not re.fullmatch(
+                r"[0-9a-f]{64}",
+                self.sha256,
+            ):
+                raise SchemaError("tensor.sha256: expected lowercase SHA-256 digest")
+        else:
+            string_value(self.alias_of, "tensor.alias_of")
+            if any(
+                value is not None
+                for value in (self.storage_file, self.storage_key, self.sha256)
+            ):
+                raise SchemaError(
+                    "tensor alias cannot carry storage_file, storage_key, or sha256"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "alias_of": self.alias_of,
             "dtype": self.dtype.value,
             "layer": self.layer,
             "layout": self.layout.value,
             "role": self.role.value,
+            "sha256": self.sha256,
             "shape": list(self.shape),
             "storage_file": self.storage_file,
             "storage_key": self.storage_key,
@@ -109,10 +130,12 @@ class TensorDescriptor:
     def from_dict(cls, value: Any, field: str) -> TensorDescriptor:
         data = object_value(value, field)
         keys = {
+            "alias_of",
             "dtype",
             "layer",
             "layout",
             "role",
+            "sha256",
             "shape",
             "storage_file",
             "storage_key",
@@ -124,16 +147,19 @@ class TensorDescriptor:
         layer_value = data["layer"]
         if layer_value is not None:
             layer_value = int_value(layer_value, f"{field}.layer", minimum=0)
+        storage_file = data["storage_file"]
+        if storage_file is not None:
+            storage_file = relative_artifact_path(
+                storage_file,
+                f"{field}.storage_file",
+            )
+        storage_key = data["storage_key"]
+        if storage_key is not None:
+            storage_key = string_value(storage_key, f"{field}.storage_key")
         return cls(
             role=enum_value(TensorRole, data["role"], f"{field}.role"),
-            storage_file=relative_artifact_path(
-                data["storage_file"],
-                f"{field}.storage_file",
-            ),
-            storage_key=string_value(
-                data["storage_key"],
-                f"{field}.storage_key",
-            ),
+            storage_file=storage_file,
+            storage_key=storage_key,
             dtype=enum_value(DataType, data["dtype"], f"{field}.dtype"),
             shape=tuple(
                 int_value(item, f"{field}.shape[{index}]", minimum=1)
@@ -145,6 +171,16 @@ class TensorDescriptor:
                 f"{field}.layout",
             ),
             layer=layer_value,
+            alias_of=(
+                None
+                if data["alias_of"] is None
+                else string_value(data["alias_of"], f"{field}.alias_of")
+            ),
+            sha256=(
+                None
+                if data["sha256"] is None
+                else string_value(data["sha256"], f"{field}.sha256")
+            ),
         )
 
 
@@ -172,6 +208,36 @@ class TensorIndex:
                 )
             semantic_keys[semantic_key] = name
             copied[name] = descriptor
+        reject_portable_path_collisions(
+            (
+                descriptor.storage_file
+                for descriptor in copied.values()
+                if descriptor.storage_file is not None
+            ),
+            "tensor_index storage files",
+        )
+        for name, descriptor in copied.items():
+            if descriptor.alias_of is None:
+                continue
+            target = copied.get(descriptor.alias_of)
+            if target is None:
+                raise SchemaError(
+                    f"tensor_index.tensors[{name!r}].alias_of: target does not exist"
+                )
+            if target.alias_of is not None:
+                raise SchemaError(
+                    f"tensor_index.tensors[{name!r}].alias_of: "
+                    "target must be a physical tensor"
+                )
+            if (
+                descriptor.dtype != target.dtype
+                or descriptor.shape != target.shape
+                or descriptor.layout != target.layout
+            ):
+                raise SchemaError(
+                    f"tensor_index.tensors[{name!r}].alias_of: "
+                    "dtype, shape, and layout must match target"
+                )
         object.__setattr__(self, "tensors", MappingProxyType(copied))
 
     def to_dict(self) -> dict[str, Any]:

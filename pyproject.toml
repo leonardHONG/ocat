@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ocat"
 version = "0.0.1"
-description = "ocat: Optimized CUDA Autoregressive Transformer runtime (single-GPU, SM89+)"
+description = "ocat: Optimized CUDA Autoregressive Transformer runtime (single-GPU, SM80+)"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
 

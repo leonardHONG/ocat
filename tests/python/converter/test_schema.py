@@ -141,6 +141,54 @@ class ArtifactSchemaTest(unittest.TestCase):
                 files=(artifact_file("weights/model.safetensors"),),
             )
 
+    def test_artifact_paths_reject_nonportable_components(self) -> None:
+        cases = (
+            (".", "relative artifact path"),
+            ("weights/a:b.safetensors", "must not contain"),
+            ("weights/a?.safetensors", "nonportable character"),
+            ("weights/a\x00.safetensors", "nonportable character"),
+            ("weights/a\x7f.safetensors", "nonportable character"),
+            ("weights/模型.safetensors", "nonportable character"),
+            ("weights/CON.safetensors", "reserved Windows name"),
+            ("weights/aux", "reserved Windows name"),
+            ("weights/com1.bin", "reserved Windows name"),
+            ("weights/NUL .txt", "reserved Windows name"),
+            ("weights/COM1 .bin", "reserved Windows name"),
+            ("weights/CONIN$", "reserved Windows name"),
+            ("weights/conout$.bin", "reserved Windows name"),
+            ("weights/model.", "must not end"),
+            ("weights/model ", "must not end"),
+        )
+        for path, message in cases:
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(SchemaError, message):
+                    artifact_file(path)
+        self.assertEqual(
+            artifact_file("weights/COM10.safetensors").path,
+            "weights/COM10.safetensors",
+        )
+
+    def test_manifest_rejects_case_insensitive_path_collision(self) -> None:
+        with self.assertRaisesRegex(SchemaError, "case-insensitive collision"):
+            ArtifactManifest(
+                source=SourceModel(
+                    reference="local",
+                    revision=None,
+                    model_type="qwen3",
+                    architectures=(),
+                ),
+                weight_files=("weights/model.safetensors",),
+                files=(
+                    artifact_file("model.json"),
+                    artifact_file("Model.JSON"),
+                    artifact_file("tensors.index.json"),
+                    artifact_file("quant.json"),
+                    artifact_file("weights/model.safetensors"),
+                ),
+                tokenizer_directory=None,
+                generation_config_file=None,
+            )
+
     def test_manifest_requires_file_records(self) -> None:
         with self.assertRaisesRegex(SchemaError, "missing referenced files"):
             ArtifactManifest(
@@ -164,6 +212,10 @@ class ArtifactSchemaTest(unittest.TestCase):
         with self.assertRaisesRegex(SchemaError, "SHA-256"):
             ArtifactFile(path="model.json", size_bytes=0, sha256="invalid")
 
+    def test_manifest_cannot_hash_case_variant_of_itself(self) -> None:
+        with self.assertRaisesRegex(SchemaError, "cannot hash itself"):
+            artifact_file("Manifest.JSON")
+
     def test_tensor_index_round_trip(self) -> None:
         tensor_index = TensorIndex(
             tensors={
@@ -175,6 +227,7 @@ class ArtifactSchemaTest(unittest.TestCase):
                     dtype=DataType.BF16,
                     shape=(3072, 1024),
                     layout=TensorLayout.FUSED_QKV_ROW_MAJOR,
+                    sha256="0" * 64,
                 )
             }
         )
@@ -182,6 +235,31 @@ class ArtifactSchemaTest(unittest.TestCase):
             TensorIndex.from_json(tensor_index.to_json()),
             tensor_index,
         )
+
+    def test_tensor_index_rejects_case_insensitive_storage_collision(self) -> None:
+        with self.assertRaisesRegex(SchemaError, "case-insensitive collision"):
+            TensorIndex(
+                tensors={
+                    "embedding": TensorDescriptor(
+                        role=TensorRole.TOKEN_EMBEDDING,
+                        storage_file="weights/model.safetensors",
+                        storage_key="embedding",
+                        dtype=DataType.BF16,
+                        shape=(8, 4),
+                        layout=TensorLayout.ROW_MAJOR,
+                        sha256="0" * 64,
+                    ),
+                    "final_norm": TensorDescriptor(
+                        role=TensorRole.FINAL_NORM,
+                        storage_file="Weights/model.safetensors",
+                        storage_key="final_norm",
+                        dtype=DataType.BF16,
+                        shape=(4,),
+                        layout=TensorLayout.ROW_MAJOR,
+                        sha256="0" * 64,
+                    ),
+                }
+            )
 
     def test_tensor_role_controls_layer_field(self) -> None:
         with self.assertRaisesRegex(SchemaError, "required for role"):
@@ -204,6 +282,7 @@ class ArtifactSchemaTest(unittest.TestCase):
             dtype=DataType.BF16,
             shape=(3072, 1024),
             layout=TensorLayout.FUSED_QKV_ROW_MAJOR,
+            sha256="0" * 64,
         )
         second = TensorDescriptor(
             role=TensorRole.QKV,
@@ -213,6 +292,7 @@ class ArtifactSchemaTest(unittest.TestCase):
             dtype=DataType.BF16,
             shape=(3072, 1024),
             layout=TensorLayout.FUSED_QKV_ROW_MAJOR,
+            sha256="0" * 64,
         )
         with self.assertRaisesRegex(SchemaError, "same role and layer"):
             TensorIndex(tensors={"first": first, "second": second})
@@ -227,6 +307,7 @@ class ArtifactSchemaTest(unittest.TestCase):
                     dtype=DataType.BF16,
                     shape=(151936, 1024),
                     layout=TensorLayout.ROW_MAJOR,
+                    sha256="0" * 64,
                 )
             }
         )
@@ -235,6 +316,58 @@ class ArtifactSchemaTest(unittest.TestCase):
                 tensor_index.tensors,
                 "other",
                 tensor_index.tensors["token_embedding"],
+            )
+
+    def test_tensor_index_round_trips_explicit_alias(self) -> None:
+        embedding = TensorDescriptor(
+            role=TensorRole.TOKEN_EMBEDDING,
+            storage_file="weights/model.safetensors",
+            storage_key="token_embedding.weight",
+            dtype=DataType.BF16,
+            shape=(151936, 1024),
+            layout=TensorLayout.ROW_MAJOR,
+            sha256="0" * 64,
+        )
+        lm_head = TensorDescriptor(
+            role=TensorRole.LM_HEAD,
+            alias_of="token_embedding.weight",
+            dtype=DataType.BF16,
+            shape=(151936, 1024),
+            layout=TensorLayout.ROW_MAJOR,
+        )
+        index = TensorIndex(
+            tensors={
+                "token_embedding.weight": embedding,
+                "lm_head.weight": lm_head,
+            }
+        )
+        decoded = TensorIndex.from_json(index.to_json())
+        self.assertEqual(decoded, index)
+        self.assertIsNone(decoded.tensors["lm_head.weight"].storage_file)
+
+    def test_tensor_alias_requires_physical_target(self) -> None:
+        with self.assertRaisesRegex(SchemaError, "target does not exist"):
+            TensorIndex(
+                tensors={
+                    "lm_head.weight": TensorDescriptor(
+                        role=TensorRole.LM_HEAD,
+                        alias_of="token_embedding.weight",
+                        dtype=DataType.BF16,
+                        shape=(151936, 1024),
+                        layout=TensorLayout.ROW_MAJOR,
+                    )
+                }
+            )
+
+    def test_physical_tensor_requires_payload_digest(self) -> None:
+        with self.assertRaisesRegex(SchemaError, "SHA-256"):
+            TensorDescriptor(
+                role=TensorRole.TOKEN_EMBEDDING,
+                storage_file="weights/model.safetensors",
+                storage_key="token_embedding.weight",
+                dtype=DataType.BF16,
+                shape=(151936, 1024),
+                layout=TensorLayout.ROW_MAJOR,
             )
 
     def test_default_quantization_round_trip(self) -> None:

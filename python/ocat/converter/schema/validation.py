@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from enum import Enum
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, TypeVar
@@ -10,6 +10,17 @@ from typing import Any, TypeVar
 from ocat.converter.schema.errors import SchemaError
 
 EnumT = TypeVar("EnumT", bound=Enum)
+
+_WINDOWS_RESERVED_NAMES = {
+    "AUX",
+    "CON",
+    "CONIN$",
+    "CONOUT$",
+    "NUL",
+    "PRN",
+    *(f"COM{index}" for index in range(1, 10)),
+    *(f"LPT{index}" for index in range(1, 10)),
+}
 
 
 def load_json(text: str, context: str) -> dict[str, Any]:
@@ -142,15 +153,53 @@ def relative_artifact_path(value: Any, field: str) -> str:
     raw = string_value(value, field)
     if "\\" in raw:
         raise SchemaError(f"{field}: artifact paths must use '/'")
+    if ":" in raw:
+        raise SchemaError(f"{field}: artifact paths must not contain ':'")
+    if any(
+        ord(character) < 32 or ord(character) > 126 or character in '<>"|?*'
+        for character in raw
+    ):
+        raise SchemaError(f"{field}: artifact paths contain a nonportable character")
     path = PurePosixPath(raw)
     if (
         path.is_absolute()
         or PureWindowsPath(raw).drive
         or str(path) != raw
+        or not path.parts
         or any(part in {"", ".", ".."} for part in path.parts)
     ):
         raise SchemaError(f"{field}: expected normalized relative artifact path")
+    for part in path.parts:
+        if part.endswith((".", " ")):
+            raise SchemaError(
+                f"{field}: artifact path components must not end with '.' or space"
+            )
+        stem = part.split(".", 1)[0].rstrip(" ")
+        if stem.upper() in _WINDOWS_RESERVED_NAMES:
+            raise SchemaError(
+                f"{field}: artifact path component {part!r} is a reserved Windows name"
+            )
     return raw
+
+
+def portable_artifact_path_key(value: str) -> str:
+    return value.casefold()
+
+
+def reject_portable_path_collisions(
+    paths: Iterable[str],
+    field: str,
+) -> None:
+    seen: dict[str, str] = {}
+    for path in paths:
+        key = portable_artifact_path_key(path)
+        previous = seen.get(key)
+        if previous is not None and previous != path:
+            raise SchemaError(
+                f"{field}: paths {previous!r} and {path!r} "
+                "have a case-insensitive collision"
+            )
+        seen[key] = path
 
 
 def optional_artifact_path(value: Any, field: str) -> str | None:

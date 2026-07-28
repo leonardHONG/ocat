@@ -1,3 +1,14 @@
+from ocat.converter.artifact import (
+    ArtifactBuilder,
+    build_artifact,
+    parse_size,
+)
+from ocat.converter.errors import ArtifactValidationError, ConversionError
+from ocat.converter.importer import (
+    ImportedModel,
+    Qwen3Importer,
+    import_external_model,
+)
 from ocat.converter.schema import (
     ActivationType,
     ArtifactFile,
@@ -18,30 +29,54 @@ from ocat.converter.schema import (
 from ocat.converter.source import (
     ExternalModel,
     ExternalModelMetadata,
+    SourceFileFingerprint,
+    SourcePathFingerprint,
     SourceScanError,
     SourceScanner,
     SourceTensorMetadata,
 )
+from ocat.converter.transform import TransformNode, TransformOp, TransformPlan
+from ocat.converter.validator import (
+    ArtifactValidator,
+    ValidatedArtifact,
+    validate_artifact,
+)
 
 __all__ = [
     "ActivationType",
+    "ArtifactBuilder",
     "ArtifactFile",
     "ArtifactManifest",
+    "ArtifactValidationError",
+    "ArtifactValidator",
+    "ConversionError",
     "DataType",
     "ExternalModel",
     "ExternalModelMetadata",
+    "ImportedModel",
     "ModelSpec",
     "NormType",
     "QuantizationSpec",
+    "Qwen3Importer",
     "RopeScalingType",
     "RopeSpec",
     "SchemaError",
     "SourceScanError",
     "SourceScanner",
+    "SourceFileFingerprint",
+    "SourcePathFingerprint",
     "SourceModel",
     "SourceTensorMetadata",
     "TensorDescriptor",
     "TensorIndex",
     "TensorLayout",
     "TensorRole",
+    "TransformNode",
+    "TransformOp",
+    "TransformPlan",
+    "ValidatedArtifact",
+    "build_artifact",
+    "import_external_model",
+    "parse_size",
+    "validate_artifact",
 ]

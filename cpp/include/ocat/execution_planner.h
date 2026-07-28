@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "ocat/execution_plan.h"
@@ -25,16 +26,23 @@ struct PlannerConfig {
   int kv_block_size = 16;
   int64_t max_workspace_bytes = 64LL * 1024 * 1024;
   bool enable_cuda_graphs = true;
+  std::vector<int> prefill_buckets = {1, 8, 32, 128, 512, 2048, 8192};
   std::vector<int> decode_buckets = {1, 2, 4, 8};
   KernelProvider gemm_provider = KernelProvider::kCublasLt;
+  KVBackend kv_backend = KVBackend::kContiguousDebug;
+  LogitsMode prefill_logits_mode = LogitsMode::kLast;
+  std::vector<int32_t> selected_positions;
 };
 
 class ExecutionPlanner {
  public:
-  ExecutableModel build(const ModelSpec& model,
-                        const ModelArtifact& artifact,
-                        const DeviceInfo& device,
-                        const PlannerConfig& config) const;
+  PlanBlueprint analyze(const ModelSpec &model, const ModelArtifact &artifact,
+                        const DeviceInfo &device,
+                        const PlannerConfig &config) const;
+
+  ExecutableModel finalize(const PlanBlueprint &blueprint,
+                           const LoadTimeBindings &bindings,
+                           KernelExecutor &kernel_executor) const;
 };
 
 }  // namespace ocat

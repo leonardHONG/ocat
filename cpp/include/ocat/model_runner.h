@@ -8,35 +8,31 @@
 
 namespace ocat {
 
-using ResolveBufferFn = void* (*)(void* context, BufferSlot slot);
+using ResolveBufferFn = DeviceBufferView (*)(void *context, BufferSlot slot);
 
 struct RuntimeBindings {
-  void* context = nullptr;
+  void *context = nullptr;
   ResolveBufferFn resolve_buffer = nullptr;
   int batch_size = 0;
   int num_tokens = 0;
+  int selected_token_count = 0;
 
-  void* resolve(const BufferBinding& binding) const;
-};
-
-class KernelExecutor {
- public:
-  virtual ~KernelExecutor() = default;
-  virtual void launch(const KernelInvocation& invocation,
-                      const RuntimeBindings& runtime, Stream stream) = 0;
+  DeviceBufferView resolve_buffer_argument(
+      const PreparedKernelArgument &argument) const;
+  ScalarValue resolve_scalar_argument(
+      const PreparedKernelArgument &argument) const;
 };
 
 class ModelRunner {
  public:
-  ModelRunner(KernelExecutor& kernel_executor, Stream stream);
-  ModelRunner(const ModelRunner&) = delete;
-  ModelRunner& operator=(const ModelRunner&) = delete;
+  explicit ModelRunner(Stream stream);
+  ModelRunner(const ModelRunner &) = delete;
+  ModelRunner &operator=(const ModelRunner &) = delete;
 
-  void execute(const ExecutionPlan& plan,
-               const RuntimeBindings& runtime) const;
+  void execute(const PreparedExecutionPlan &plan,
+               const RuntimeBindings &runtime) const;
 
  private:
-  KernelExecutor& kernel_executor_;
   Stream stream_ = nullptr;
 };
 

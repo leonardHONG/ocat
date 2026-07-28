@@ -145,6 +145,20 @@ class JsonReaderTest(unittest.TestCase):
 
 
 class SafeTensorsHeaderTest(unittest.TestCase):
+    def test_records_header_and_file_fingerprint(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model.safetensors"
+            path.write_bytes(_encode_safetensors({"a": ("BF16", (4,))}))
+            header = read_safetensors_header(path)
+            self.assertEqual(len(header.header_sha256), 64)
+            self.assertIsNotNone(header.file_fingerprint)
+            assert header.file_fingerprint is not None
+            self.assertEqual(header.file_fingerprint.size_bytes, path.stat().st_size)
+            self.assertEqual(
+                header.file_fingerprint.header_sha256,
+                header.header_sha256,
+            )
+
     def test_parses_header_without_reading_payload(self) -> None:
         data = _encode_safetensors(
             {
@@ -425,12 +439,40 @@ class SourceScannerTest(unittest.TestCase):
             self.assertEqual(metadata.total_tensor_bytes, tensor_bytes)
             self.assertEqual(metadata.dtype_counts, {"BF16": 2})
             self.assertEqual(metadata.tokenizer_files, ("tokenizer.json",))
+            tokenizer_fingerprint = metadata.tokenizer_file_fingerprints[
+                "tokenizer.json"
+            ]
+            self.assertEqual(
+                tokenizer_fingerprint.resolved_path,
+                (root / "tokenizer.json").resolve(),
+            )
+            self.assertEqual(
+                tokenizer_fingerprint.size_bytes,
+                (root / "tokenizer.json").stat().st_size,
+            )
             self.assertIsNotNone(metadata.generation_config)
             self.assertTrue(metadata.has_remote_code)
             with self.assertRaises(TypeError):
                 operator.setitem(metadata.config, "other", 1)
             with self.assertRaises(TypeError):
                 operator.setitem(metadata.config["auto_map"], "other", 1)
+
+    def test_rejects_case_insensitive_tokenizer_destination_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _write_config(root)
+            _write_safetensors(
+                root / "model.safetensors",
+                {"model.embed_tokens.weight": ("BF16", (8, 4))},
+            )
+            _write_json(root / "tokenizer.json", {"version": "1.0"})
+            _write_json(root / "tokenizer" / "Tokenizer.JSON", {"version": "1.0"})
+
+            with self.assertRaisesRegex(
+                SourceScanError,
+                "case-insensitive destination collision",
+            ):
+                SourceScanner().scan(root)
 
     def test_scans_sharded_model_and_reconciles_index(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -472,6 +514,28 @@ class SourceScannerTest(unittest.TestCase):
             first = metadata.tensors["a"]
             header = read_safetensors_header(root / "model-00001-of-00002.safetensors")
             self.assertEqual(first.file_offset, 8 + header.header_size)
+
+    def test_scans_unicode_source_shard_name(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _write_config(root)
+            shard = "模型-00001-of-00001.safetensors"
+            total_size = _write_safetensors(
+                root / shard,
+                {"a": ("BF16", (3,))},
+            )
+            _write_json(
+                root / "model.safetensors.index.json",
+                {
+                    "metadata": {"total_size": total_size},
+                    "weight_map": {"a": shard},
+                },
+            )
+
+            metadata = SourceScanner().scan(root).metadata
+
+            self.assertEqual(metadata.weight_files, (shard,))
+            self.assertEqual(tuple(metadata.tensors), ("a",))
 
     def test_rejects_missing_config(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -736,6 +800,7 @@ class SourceScannerTest(unittest.TestCase):
             blobs.mkdir(parents=True)
             snapshot.mkdir(parents=True)
             config_blob = blobs / "config-hash"
+            tokenizer_blob = blobs / "tokenizer-hash"
             weight_blob = blobs / "weight-hash"
             _write_json(
                 config_blob,
@@ -748,13 +813,19 @@ class SourceScannerTest(unittest.TestCase):
                 weight_blob,
                 {"a": ("F32", (1,))},
             )
+            _write_json(tokenizer_blob, {"version": "1.0"})
             try:
                 (snapshot / "config.json").symlink_to(config_blob)
                 (snapshot / "model.safetensors").symlink_to(weight_blob)
+                (snapshot / "tokenizer.json").symlink_to(tokenizer_blob)
             except OSError as error:
                 self.skipTest(f"symbolic links unavailable: {error}")
             metadata = SourceScanner().scan(snapshot).metadata
             self.assertEqual(tuple(metadata.tensors), ("a",))
+            self.assertEqual(
+                metadata.tokenizer_file_fingerprints["tokenizer.json"].resolved_path,
+                tokenizer_blob.resolve(),
+            )
 
     def test_path_policy_allows_hugging_face_cache_blob(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

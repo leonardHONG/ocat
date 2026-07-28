@@ -8,7 +8,10 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from ocat.converter.artifact import build_artifact, parse_size
+from ocat.converter.errors import ConversionError
 from ocat.converter.source import SourceScanError, SourceScanner
+from ocat.converter.validator import validate_artifact
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -33,17 +36,37 @@ def _build_parser() -> argparse.ArgumentParser:
     build_parser.add_argument(
         "--model",
         required=True,
-        help="Hugging Face model id or local path",
+        type=Path,
+        help="local Hugging Face model directory",
     )
     build_parser.add_argument(
         "--out",
         required=True,
+        type=Path,
         help="output artifact directory",
     )
     build_parser.add_argument(
-        "--dtype",
-        default="bf16",
-        choices=["bf16", "f16"],
+        "--max-shard-size",
+        default=parse_size("1GiB"),
+        type=parse_size,
+        help="maximum tensor payload bytes per shard, such as 1GiB",
+    )
+    build_parser.add_argument(
+        "--chunk-size",
+        default=parse_size("8MiB"),
+        type=parse_size,
+        help="streaming copy size, such as 8MiB",
+    )
+
+    validate_parser = commands.add_parser(
+        "validate",
+        help="validate an ocat artifact without loading CUDA",
+    )
+    validate_parser.add_argument(
+        "--artifact",
+        required=True,
+        type=Path,
+        help="local ocat artifact directory",
     )
     return parser
 
@@ -85,7 +108,53 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         return
 
-    raise NotImplementedError(f"ocat-convert build: not implemented; args={args}")
+    if args.command == "build":
+        try:
+            manifest = build_artifact(
+                args.model,
+                args.out,
+                max_shard_size=args.max_shard_size,
+                chunk_size=args.chunk_size,
+            )
+        except (SourceScanError, ConversionError) as error:
+            parser.error(str(error))
+        _write_document(
+            {
+                "artifact": str(args.out),
+                "file_count": len(manifest.files) + 1,
+                "weight_files": list(manifest.weight_files),
+            }
+        )
+        return
+
+    if args.command == "validate":
+        try:
+            artifact = validate_artifact(args.artifact)
+        except ConversionError as error:
+            parser.error(str(error))
+        _write_document(
+            {
+                "artifact": str(artifact.root),
+                "model_type": artifact.manifest.source.model_type,
+                "tensor_count": len(artifact.tensor_index.tensors),
+                "weight_files": list(artifact.manifest.weight_files),
+            }
+        )
+        return
+
+    raise AssertionError(f"unhandled command {args.command!r}")
+
+
+def _write_document(document: dict[str, object]) -> None:
+    sys.stdout.write(
+        json.dumps(
+            document,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
 
 
 if __name__ == "__main__":

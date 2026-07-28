@@ -3,13 +3,17 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 #include "ocat/kv_layout.h"
 #include "ocat/types.h"
 
 namespace ocat {
+
+struct RuntimeBindings;
+class ExecutionPlanner;
 
 enum class ExecutionPhase : uint8_t {
   kPrefill,
@@ -27,6 +31,7 @@ enum class KernelOp : uint8_t {
   kEmbedding,
   kNorm,
   kQkvProjection,
+  kQkvSplit,
   kQkNorm,
   kRope,
   kKvAppend,
@@ -38,6 +43,8 @@ enum class KernelOp : uint8_t {
   kActivationMul,
   kDownProjection,
   kFinalNorm,
+  kLastTokenGather,
+  kSelectedTokenGather,
   kLmHead,
 };
 
@@ -46,7 +53,7 @@ struct KernelId {
   KernelOp op = KernelOp::kEmbedding;
   uint16_t variant = 0;
 
-  bool operator==(const KernelId&) const = default;
+  bool operator==(const KernelId &) const = default;
 };
 
 struct Dim3 {
@@ -75,15 +82,19 @@ enum class BufferSlot : uint8_t {
   kHidden,
   kResidual,
   kNorm,
+  kQkvProjected,
   kQkv,
   kAttention,
   kGateUp,
   kMlp,
+  kLmInput,
   kLogits,
   kKvPool,
   kBlockTables,
   kSequenceLengths,
   kSlotMapping,
+  kSelectedTokenIndices,
+  kWorkspace,
   kCount,
 };
 
@@ -93,27 +104,15 @@ enum class BufferAccess : uint8_t {
   kReadWrite,
 };
 
-struct BufferBinding {
-  uint8_t argument_index = 0;
+struct BufferRegion {
   BufferSlot slot = BufferSlot::kWeights;
-  BufferAccess access = BufferAccess::kRead;
   size_t offset_bytes = 0;
+  size_t size_bytes = 0;
 };
 
-struct BufferBindings {
-  static constexpr size_t kMaxBindings = 12;
-
-  std::array<BufferBinding, kMaxBindings> values{};
-  uint8_t size = 0;
-
-  void add(BufferSlot slot, BufferAccess access = BufferAccess::kRead,
-           size_t offset_bytes = 0) {
-    if (size == kMaxBindings) {
-      throw std::length_error("too many kernel buffer bindings");
-    }
-    values[size] = BufferBinding{size, slot, access, offset_bytes};
-    ++size;
-  }
+struct DeviceBufferView {
+  void *data = nullptr;
+  size_t size_bytes = 0;
 };
 
 enum class ScalarType : uint8_t {
@@ -124,7 +123,7 @@ enum class ScalarType : uint8_t {
   kBool,
 };
 
-struct ScalarArgument {
+struct ScalarValue {
   ScalarType type = ScalarType::kI32;
   union {
     int32_t i32;
@@ -134,61 +133,123 @@ struct ScalarArgument {
     bool boolean;
   } value{0};
 
-  static ScalarArgument i32(int32_t input) {
-    ScalarArgument argument;
+  static ScalarValue i32(int32_t input) {
+    ScalarValue argument;
     argument.type = ScalarType::kI32;
     argument.value.i32 = input;
     return argument;
   }
 
-  static ScalarArgument i64(int64_t input) {
-    ScalarArgument argument;
+  static ScalarValue i64(int64_t input) {
+    ScalarValue argument;
     argument.type = ScalarType::kI64;
     argument.value.i64 = input;
     return argument;
   }
 
-  static ScalarArgument f32(float input) {
-    ScalarArgument argument;
+  static ScalarValue f32(float input) {
+    ScalarValue argument;
     argument.type = ScalarType::kF32;
     argument.value.f32 = input;
     return argument;
   }
 
-  static ScalarArgument f64(double input) {
-    ScalarArgument argument;
+  static ScalarValue f64(double input) {
+    ScalarValue argument;
     argument.type = ScalarType::kF64;
     argument.value.f64 = input;
     return argument;
   }
 
-  static ScalarArgument boolean(bool input) {
-    ScalarArgument argument;
+  static ScalarValue boolean(bool input) {
+    ScalarValue argument;
     argument.type = ScalarType::kBool;
     argument.value.boolean = input;
     return argument;
   }
 };
 
-struct ScalarArguments {
-  static constexpr size_t kMaxScalars = 12;
+enum class KernelArgumentKind : uint8_t {
+  kTensor,
+  kScalar,
+  kWorkspace,
+  kOpaqueProviderState,
+};
 
-  std::array<ScalarArgument, kMaxScalars> values{};
-  uint8_t size = 0;
+enum class ArgumentBindingTime : uint8_t {
+  kPlan,
+  kLoad,
+  kRuntime,
+};
 
-  void add(ScalarArgument value) {
-    if (size == kMaxScalars) {
-      throw std::length_error("too many kernel scalar arguments");
-    }
-    values[size++] = value;
-  }
+enum class RuntimeScalar : uint8_t {
+  kBatchSize,
+  kNumTokens,
+  kSelectedTokenCount,
+};
+
+struct KernelArgument {
+  uint16_t argument_index = 0;
+  KernelArgumentKind kind = KernelArgumentKind::kTensor;
+  ArgumentBindingTime binding_time = ArgumentBindingTime::kRuntime;
+  BufferAccess access = BufferAccess::kRead;
+  DType dtype = DType::kF32;
+  uint32_t required_alignment = 1;
+  BufferRegion buffer;
+  ScalarValue scalar;
+  RuntimeScalar runtime_scalar = RuntimeScalar::kBatchSize;
+
+  static KernelArgument buffer_argument(
+      uint16_t argument_index, BufferRegion region, BufferAccess access,
+      ArgumentBindingTime binding_time = ArgumentBindingTime::kRuntime,
+      DType dtype = DType::kF32, uint32_t required_alignment = 1,
+      KernelArgumentKind kind = KernelArgumentKind::kTensor);
+  static KernelArgument scalar_argument(uint16_t argument_index,
+                                        ScalarValue value);
+  static KernelArgument runtime_scalar_argument(uint16_t argument_index,
+                                                ScalarType type,
+                                                RuntimeScalar source);
+};
+
+struct KernelProblem {
+  int layer = -1;
+  int num_layers = 0;
+  int max_batch_size = 1;
+  int max_num_tokens = 1;
+  int max_requests = 1;
+  int max_seq_len = 1;
+  int hidden_size = 0;
+  int intermediate_size = 0;
+  int vocab_size = 0;
+  int num_query_heads = 0;
+  int num_kv_heads = 0;
+  int head_dim = 0;
+  float rms_norm_eps = 0.0f;
+  float attention_scale = 0.0f;
+  float rope_theta = 10000.0f;
+  float rope_factor = 1.0f;
+  int rope_scaling_type = 0;
+  int rope_original_max_positions = 0;
+  KVBackend kv_backend = KVBackend::kContiguousDebug;
+  size_t k_cache_base_offset = 0;
+  size_t v_cache_base_offset = 0;
+  size_t kv_layer_stride_bytes = 0;
+  DType kv_dtype = DType::kBF16;
+  bool gemm = false;
+  bool has_bias = false;
+  int64_t m = 0;
+  int64_t n = 0;
+  int64_t k = 0;
+  DType activation_dtype = DType::kF32;
+  DType weight_dtype = DType::kF32;
+  DType output_dtype = DType::kF32;
 };
 
 struct KernelInvocation {
   KernelId kernel_id;
+  KernelProblem problem;
   LaunchConfig launch;
-  BufferBindings buffers;
-  ScalarArguments scalars;
+  std::vector<KernelArgument> arguments;
 };
 
 struct MemoryPlan {
@@ -198,26 +259,141 @@ struct MemoryPlan {
   int64_t workspace_bytes = 0;
   int64_t graph_static_bytes = 0;
   int64_t metadata_bytes = 0;
+  std::array<BufferRegion, static_cast<size_t>(BufferSlot::kCount)>
+      buffer_regions{};
+};
+
+struct TensorRegion {
+  BufferRegion buffer;
+  DType dtype = DType::kF32;
+  uint8_t rank = 0;
+  std::array<int64_t, 4> dimensions{};
+  std::array<size_t, 4> strides_bytes{};
+};
+
+struct QkvTensorRegions {
+  TensorRegion query;
+  TensorRegion key;
+  TensorRegion value;
+};
+
+struct PlanTensorRegions {
+  TensorRegion qkv_projected;
+  QkvTensorRegions qkv;
+  TensorRegion lm_input;
+  TensorRegion logits;
+};
+
+enum class LogitsMode : uint8_t {
+  kAll,
+  kLast,
+  kSelected,
+};
+
+struct PlanConstraints {
+  int min_batch_size = 1;
+  int max_batch_size = 1;
+  int min_num_tokens = 1;
+  int max_num_tokens = 1;
+  bool one_token_per_request = false;
+  LogitsMode logits_mode = LogitsMode::kAll;
 };
 
 struct GraphPlan {
+  bool requested = false;
   bool enabled = false;
   bool full_step_graph = false;
   int batch_bucket = -1;
 };
 
-struct ExecutionPlan {
+struct ExecutionPlanBlueprint {
   ExecutionPhase phase = ExecutionPhase::kPrefill;
   int batch_bucket = -1;
+  PlanConstraints constraints;
+  LogitsMode logits_mode = LogitsMode::kAll;
+  PlanTensorRegions tensor_regions;
   std::vector<KernelInvocation> invocations;
-  MemoryPlan memory_plan;
-  KVLayoutPlan kv_plan;
   GraphPlan graph_plan;
 };
 
+struct PlanBlueprint {
+  MemoryPlan memory_plan;
+  KVLayoutPlan kv_plan;
+  std::vector<ExecutionPlanBlueprint> prefill_plans;
+  std::vector<ExecutionPlanBlueprint> decode_plans;
+
+ private:
+  struct TrustedState;
+  std::shared_ptr<const TrustedState> trusted_;
+
+  friend class ExecutionPlanner;
+};
+
+struct LoadTimeBindings {
+  std::array<DeviceBufferView, static_cast<size_t>(BufferSlot::kCount)>
+      values{};
+  std::array<bool, static_cast<size_t>(BufferSlot::kCount)> bound{};
+  std::shared_ptr<void> owner;
+
+  void bind(BufferSlot slot, DeviceBufferView view);
+  void retain(std::shared_ptr<void> allocation_owner);
+};
+
+struct PreparedKernelArgument {
+  KernelArgument descriptor;
+  DeviceBufferView plan_buffer;
+};
+
+struct PreparedKernelInvocation;
+
+using PreparedLaunchFn = void (*)(void *state,
+                                  const PreparedKernelInvocation &invocation,
+                                  const RuntimeBindings &runtime,
+                                  Stream stream);
+
+struct PreparedLaunch {
+  std::shared_ptr<void> state;
+  PreparedLaunchFn function = nullptr;
+};
+
+struct PreparedKernelInvocation {
+  KernelId kernel_id;
+  KernelProblem problem;
+  LaunchConfig launch;
+  std::vector<PreparedKernelArgument> arguments;
+  PreparedLaunch prepared_launch;
+};
+
+struct ExecutionDomain {
+  std::mutex mutex;
+  Stream stream = nullptr;
+  bool stream_bound = false;
+};
+
+class KernelExecutor {
+ public:
+  virtual ~KernelExecutor() = default;
+  virtual PreparedLaunch prepare(
+      const PreparedKernelInvocation &invocation) = 0;
+};
+
+struct PreparedExecutionPlan {
+  ExecutionPhase phase = ExecutionPhase::kPrefill;
+  int batch_bucket = -1;
+  PlanConstraints constraints;
+  LogitsMode logits_mode = LogitsMode::kAll;
+  PlanTensorRegions tensor_regions;
+  std::vector<PreparedKernelInvocation> invocations;
+  GraphPlan graph_plan;
+  std::shared_ptr<ExecutionDomain> execution_domain;
+  std::shared_ptr<void> load_owner;
+};
+
 struct ExecutableModel {
-  ExecutionPlan prefill_plan;
-  std::vector<ExecutionPlan> decode_plans;
+  MemoryPlan memory_plan;
+  KVLayoutPlan kv_plan;
+  std::vector<PreparedExecutionPlan> prefill_plans;
+  std::vector<PreparedExecutionPlan> decode_plans;
 };
 
 }  // namespace ocat

@@ -13,6 +13,8 @@ from ocat.converter.schema.validation import (
     object_value,
     optional_artifact_path,
     optional_string,
+    portable_artifact_path_key,
+    reject_portable_path_collisions,
     relative_artifact_path,
     require_version,
     string_tuple,
@@ -34,7 +36,9 @@ class ArtifactFile:
 
     def __post_init__(self) -> None:
         relative_artifact_path(self.path, "manifest.files.path")
-        if self.path == "manifest.json":
+        if portable_artifact_path_key(self.path) == portable_artifact_path_key(
+            "manifest.json"
+        ):
             raise SchemaError("manifest.files.path: manifest cannot hash itself")
         int_value(self.size_bytes, "manifest.files.size_bytes", minimum=0)
         if not re.fullmatch(r"[0-9a-f]{64}", self.sha256):
@@ -149,6 +153,7 @@ class ArtifactManifest:
                 )
         if len(set(weight_files)) != len(weight_files):
             raise SchemaError("manifest.weight_files: duplicate path")
+        reject_portable_path_collisions(weight_files, "manifest.weight_files")
         object.__setattr__(self, "weight_files", weight_files)
         if not isinstance(self.files, tuple) or not self.files:
             raise SchemaError("manifest.files: expected non-empty tuple")
@@ -158,6 +163,7 @@ class ArtifactManifest:
         file_paths = [item.path for item in files]
         if len(set(file_paths)) != len(file_paths):
             raise SchemaError("manifest.files: duplicate path")
+        reject_portable_path_collisions(file_paths, "manifest.files")
         object.__setattr__(self, "files", files)
         relative_artifact_path(self.model_file, "manifest.model_file")
         relative_artifact_path(
