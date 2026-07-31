@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build under WSL2/Linux. Windows-native builds are a non-goal (docs/non_goals.md).
-# Tip: clone the repo into WSL ext4 — building from /mnt/d is several times slower.
+# Build from a Unix-like shell on Linux or WSL2.
+# WSL2 builds are faster from ext4 than from /mnt.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

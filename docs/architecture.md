@@ -4,6 +4,8 @@ ocat 是一个单卡优先的 CUDA LLM 推理运行时。它不打算成为另�
 
 我们对标的不是这三个项目的功能列表，而是它们各自最难的那部分。从 vLLM 学 paged KV cache 和 continuous batching，从 SGLang 学低开销调度和 cache-aware 的思路，从 llama.cpp 学轻量、可本地运行的工程纪律，从 TensorRT-LLM 学为特定硬件做执行规划。不做的事情见 non_goals.md。
 
+Linux x86_64 和 Windows x64 共用 Core、CUDA kernel 和 Artifact；平台差异限制在文件、路径和打包边界。
+
 ## 分层
 
 ```
@@ -26,7 +28,7 @@ KV Cache 的默认布局是 NHD，块地址由 block id 推导，元数据里不
 
 Model Runner 不是通用图执行器，也不理解模型类型。ExecutionPlanner 在加载阶段把 dense decoder 编译为 prefill 计划和按 batch bucket 划分的 decode 计划；每个计划是已经确定 kernel、buffer、scalar 和 launch 配置的 KernelInvocation 序列。Model Runner 只做绑定与执行，decode 的稳态目标是一整步捕获成一张 CUDA Graph 直接重放。
 
-Kernel 层把 sm_89、sm_90a、sm_100、sm_120 当成四个独立的家族。GeForce Blackwell 和数据中心 Blackwell 名字相同，但指令、库支持和编译目标都要分开验证；好消息是 sm_120 的编程模型更接近 Ada，在 4090 上的投入可以直接复用到 5090。
+Kernel 层按 sm_80、sm_86、sm_89、sm_90a、sm_100 和 sm_120 分族。GeForce Blackwell 与数据中心 Blackwell 分开验证。
 
 ## 窄腰
 

@@ -43,6 +43,6 @@ paged 之外的调度、continuous batching、CUDA Graph、HTTP 接口、FP8、I
 
 ## 工程约定
 
-构建只在 Linux 和 WSL2 上进行，Windows 原生构建不支持。用 WSL 的话请把仓库 clone 进 ext4 文件系统，在 /mnt 路径下编译会慢好几倍。换行符由 .gitattributes 统一为 LF。
+Linux x86_64 和 Windows x64 是共同支持的 CUDA 构建目标，共用 Core、kernel 和 Artifact 格式。WSL2 作为 Linux 环境支持。文本文件统一使用 LF。
 
-CI 没有 GPU，所以线上只做编译检查和纯 Python 单测，CUDA 正确性测试和性能基准在本地跑，推送前执行 scripts/prepush_gpu.sh。
+无 GPU 的 CI 在两个平台执行编译检查和 Python 单测；CUDA 正确性与性能门禁在 GPU 机器执行。

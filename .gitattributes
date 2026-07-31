@@ -1,5 +1,4 @@
-# Build target is Linux/WSL2 only; enforce LF everywhere to avoid CRLF noise
-# between the Windows-tracked working tree and WSL builds.
+# Keep source text LF across Linux, Windows, and WSL2.
 * text=auto eol=lf
 *.sh text eol=lf
 *.png binary

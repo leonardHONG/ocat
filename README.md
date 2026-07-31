@@ -1,11 +1,10 @@
 # ocat
 
 ocat is an experimental single-GPU LLM inference runtime focused on CUDA
-kernels, KV-cache management, and autoregressive decoding. It targets SM89
+kernels, KV-cache management, and autoregressive decoding. It targets SM80
 and newer NVIDIA GPUs and supports Llama/Qwen-like dense decoder-only models.
 
-The project is in the skeleton stage: interfaces and design documents are in
-place, implementation starts with milestone M0.
+The project is under active development.
 
 ## Design
 
@@ -16,10 +15,18 @@ place, implementation starts with milestone M0.
 
 ## Building
 
-Linux or WSL2 only, with CUDA 12.8 or newer. If you use WSL2, clone the
-repository into the WSL ext4 filesystem rather than under /mnt, otherwise
-build IO is several times slower.
+Requirements: CMake 3.26+, a C++20 compiler, and CUDA 11.8+. Blackwell targets
+require CUDA 12.8+.
+
+Linux or WSL2:
 
 ```bash
 ./scripts/build.sh
+```
+
+Windows, from a VS 2022 Developer PowerShell:
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
 ```

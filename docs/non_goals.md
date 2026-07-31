@@ -14,8 +14,6 @@ ocat 的目标是把单卡 CUDA decode path 的每一层吃透，做到可验证
 
 **CPU、AMD、Metal、Vulkan 后端。** CUDA-only 是 ADR 级别的决定。一个人维护多后端的结局是所有后端都停在半成品。
 
-**Windows 原生构建。** 开发可以在 Windows 上进行，构建目标只有 Linux 和 WSL2。
-
 **Kubernetes 和生产 serving 运维。**
 
 **beam search。**
